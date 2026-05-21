@@ -423,7 +423,7 @@ export const createMcpServer = (): McpServer => {
 	tool(
 		"mobile_click_on_screen_at_coordinates",
 		"Click Screen",
-		"Click on the screen at given x,y coordinates. If clicking on an element, use the list_elements_on_screen tool to find the coordinates.",
+		"Click a point on the screen at absolute pixel x,y coordinates. If clicking an element from mobile_list_elements_on_screen, compute the center of that element's rectangle first.",
 		{
 			device: z.string().describe("The device identifier to use. Use mobile_list_available_devices to find which devices are available to you."),
 			x: z.coerce.number().describe("The x coordinate to click on the screen, in pixels"),
@@ -440,7 +440,7 @@ export const createMcpServer = (): McpServer => {
 	tool(
 		"mobile_double_tap_on_screen",
 		"Double Tap Screen",
-		"Double-tap on the screen at given x,y coordinates.",
+		"Double-tap a point on the screen at absolute pixel x,y coordinates.",
 		{
 			device: z.string().describe("The device identifier to use. Use mobile_list_available_devices to find which devices are available to you."),
 			x: z.coerce.number().describe("The x coordinate to double-tap, in pixels"),
@@ -455,9 +455,29 @@ export const createMcpServer = (): McpServer => {
 	);
 
 	tool(
+		"mobile_multi_tap_on_screen",
+		"Multi Tap Screen",
+		"Tap multiple absolute pixel point coordinates sequentially with a delay between each tap. Useful for secure or random keypads; repeated identical points are allowed.",
+		{
+			device: z.string().describe("The device identifier to use. Use mobile_list_available_devices to find which devices are available to you."),
+			coordinates: z.array(z.object({
+				x: z.coerce.number().describe("The x coordinate in pixels"),
+				y: z.coerce.number().describe("The y coordinate in pixels"),
+			})).min(1).describe("The coordinates to tap sequentially."),
+			delayMs: z.coerce.number().min(0).default(100).describe("Delay in milliseconds between taps. No delay is applied after the final tap."),
+		},
+		{ destructiveHint: true },
+		async ({ device, coordinates, delayMs }) => {
+			const robot = getRobotFromDevice(device);
+			await robot.multiTap(coordinates, delayMs);
+			return `Tapped ${coordinates.length} coordinates with ${delayMs}ms delay between taps`;
+		}
+	);
+
+	tool(
 		"mobile_long_press_on_screen_at_coordinates",
 		"Long Press Screen",
-		"Long press on the screen at given x,y coordinates. If long pressing on an element, use the list_elements_on_screen tool to find the coordinates.",
+		"Long press a point on the screen at absolute pixel x,y coordinates. If long pressing an element from mobile_list_elements_on_screen, compute the center of that element's rectangle first.",
 		{
 			device: z.string().describe("The device identifier to use. Use mobile_list_available_devices to find which devices are available to you."),
 			x: z.coerce.number().describe("The x coordinate to long press on the screen, in pixels"),
@@ -476,7 +496,7 @@ export const createMcpServer = (): McpServer => {
 	tool(
 		"mobile_list_elements_on_screen",
 		"List Screen Elements",
-		"List elements on screen and their coordinates, with display text or accessibility label. Do not cache this result.",
+		"List elements on screen with display text or accessibility label. The coordinates field is a rectangle: x/y are top-left, width/height are dimensions. Do not cache this result.",
 		{
 			device: z.string().describe("The device identifier to use. Use mobile_list_available_devices to find which devices are available to you.")
 		},

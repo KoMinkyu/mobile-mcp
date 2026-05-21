@@ -116,6 +116,11 @@ export interface Robot {
 	tap(x: number, y: number): Promise<void>;
 
 	/**
+	 * Tap on multiple coordinates sequentially.
+	 */
+	multiTap(coordinates: Array<{ x: number; y: number }>, delayMs: number): Promise<void>;
+
+	/**
 	 * Tap on a specific coordinate on the screen.
 	 */
 	doubleTap(x: number, y: number): Promise<void>;

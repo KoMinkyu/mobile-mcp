@@ -186,6 +186,16 @@ export class MobileDevice implements Robot {
 		this.runCommand(["io", "tap", `${x},${y}`]);
 	}
 
+	public async multiTap(coordinates: Array<{ x: number; y: number }>, delayMs: number): Promise<void> {
+		for (let i = 0; i < coordinates.length; i++) {
+			const coordinate = coordinates[i];
+			await this.tap(coordinate.x, coordinate.y);
+			if (i < coordinates.length - 1) {
+				await new Promise(resolve => setTimeout(resolve, delayMs));
+			}
+		}
+	}
+
 	public async doubleTap(x: number, y: number): Promise<void> {
 		// TODO: should move into mobilecli itself as "io doubletap"
 		await this.tap(x, y);

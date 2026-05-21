@@ -92,10 +92,11 @@ How we help to scale mobile automation:
 ### Screen Interaction
 - **`mobile_take_screenshot`** - Take a screenshot to understand what's on screen
 - **`mobile_save_screenshot`** - Save a screenshot to a file
-- **`mobile_list_elements_on_screen`** - List UI elements with their coordinates and properties
-- **`mobile_click_on_screen_at_coordinates`** - Click at specific x,y coordinates
-- **`mobile_double_tap_on_screen`** - Double-tap at specific coordinates
-- **`mobile_long_press_on_screen_at_coordinates`** - Long press at specific coordinates
+- **`mobile_list_elements_on_screen`** - List UI elements with rectangle coordinates and properties
+- **`mobile_click_on_screen_at_coordinates`** - Click at a specific point coordinate
+- **`mobile_double_tap_on_screen`** - Double-tap at a specific point coordinate
+- **`mobile_multi_tap_on_screen`** - Tap multiple coordinates sequentially with a configurable delay
+- **`mobile_long_press_on_screen_at_coordinates`** - Long press at a specific point coordinate
 - **`mobile_swipe_on_screen`** - Swipe in any direction (up, down, left, right)
 
 ### Input & Navigation
@@ -450,6 +451,34 @@ What you will need to connect MCP with your agent and mobile devices:
 - [Android Platform Tools](https://developer.android.com/tools/releases/platform-tools)
 - [node.js](https://nodejs.org/en/download/) v22+
 - [MCP](https://modelcontextprotocol.io/introduction) supported foundational models or agents, like [Claude MCP](https://modelcontextprotocol.io/quickstart/server), [OpenAI Agent SDK](https://openai.github.io/openai-agents-python/mcp/), [Copilot Studio](https://www.microsoft.com/en-us/microsoft-copilot/blog/copilot-studio/introducing-model-context-protocol-mcp-in-copilot-studio-simplified-integration-with-ai-apps-and-agents/)
+
+### Android Requirements
+
+- ADB is required for Android emulators and real devices.
+- Python 3.7+ with `uiautomator2` is optional but highly recommended for more reliable hierarchy dumps.
+- Secure screens such as TransKey, banking apps, and PIN entry may require the Python fallback to expose keypad labels and coordinates.
+- Install the optional Python dependency with `pip3 install uiautomator2`.
+- Verify the optional Python dependency with `python3 -c "import uiautomator2"`.
+
+### Coordinate Policy
+
+Android element rectangles come from UIAutomator XML `bounds="[left,top][right,bottom]"` values. Coordinates are absolute pixel coordinates in the device's current screen orientation. They are not converted to dp, density-independent pixels, or screenshot-scaled coordinates.
+
+`mobile_list_elements_on_screen` keeps the existing `coordinates` field name for API compatibility, but the value is a rectangle:
+
+- `coordinates.x`: left
+- `coordinates.y`: top
+- `coordinates.width`: right - left
+- `coordinates.height`: bottom - top
+
+Point tools such as `mobile_click_on_screen_at_coordinates`, `mobile_double_tap_on_screen`, `mobile_long_press_on_screen_at_coordinates`, and `mobile_multi_tap_on_screen` accept point coordinates, not rectangles. To tap an element, compute its center:
+
+```ts
+const centerX = element.coordinates.x + Math.floor(element.coordinates.width / 2);
+const centerY = element.coordinates.y + Math.floor(element.coordinates.height / 2);
+```
+
+For secure or randomized keypads, do not cache coordinates. Read the screen immediately before tapping, find the element by text, label, or identifier, compute its center, and pass that point to the tap tool. `mobile_multi_tap_on_screen` accepts repeated identical points, waits `delayMs` between taps, and does not wait after the last tap.
 
 ### Simulators, Emulators, and Real Devices
 

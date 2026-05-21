@@ -1,6 +1,7 @@
 import path from "node:path";
-import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import os from "node:os";
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync, readFileSync, unlinkSync } from "node:fs";
 
 import * as xml from "fast-xml-parser";
 
@@ -13,7 +14,7 @@ export interface AndroidDevice {
 }
 
 interface UiAutomatorXmlNode {
-	node: UiAutomatorXmlNode[];
+	node?: UiAutomatorXmlNode | UiAutomatorXmlNode[];
 	class?: string;
 	text?: string;
 	bounds?: string;
@@ -26,7 +27,7 @@ interface UiAutomatorXmlNode {
 
 interface UiAutomatorXml {
 	hierarchy: {
-		node: UiAutomatorXmlNode;
+		node?: UiAutomatorXmlNode | UiAutomatorXmlNode[];
 	};
 }
 
@@ -69,6 +70,11 @@ const BUTTON_MAP: Record<Button, string> = {
 
 const TIMEOUT = 30000;
 const MAX_BUFFER_SIZE = 1024 * 1024 * 8;
+const HTTP_UIAUTOMATOR_TIMEOUT = 10000;
+const PYTHON_IMPORT_TIMEOUT = 5000;
+const PYTHON_DUMP_TIMEOUT = 30000;
+const SHELL_DUMP_RETRIES = 10;
+const SHELL_DUMP_RETRY_DELAY = 500;
 
 type AndroidDeviceType = "tv" | "mobile";
 
@@ -321,16 +327,18 @@ export class AndroidRobot implements Robot {
 		return this.adb("exec-out", "screencap", "-p", "-d", `${displayId}`);
 	}
 
-	private collectElements(node: UiAutomatorXmlNode): ScreenElement[] {
+	private collectElements(node?: UiAutomatorXmlNode): ScreenElement[] {
 		const elements: Array<ScreenElement> = [];
 
-		if (node.node) {
-			if (Array.isArray(node.node)) {
-				for (const childNode of node.node) {
-					elements.push(...this.collectElements(childNode));
-				}
-			} else {
-				elements.push(...this.collectElements(node.node));
+		if (!node) {
+			return elements;
+		}
+
+		const childNodes = node.node;
+		if (childNodes) {
+			const children = Array.isArray(childNodes) ? childNodes : [childNodes];
+			for (const childNode of children) {
+				elements.push(...this.collectElements(childNode));
 			}
 		}
 
@@ -348,7 +356,7 @@ export class AndroidRobot implements Robot {
 			}
 
 			const resourceId = node["resource-id"];
-			if (resourceId !== null && resourceId !== "") {
+			if (resourceId) {
 				element.identifier = resourceId;
 			}
 
@@ -362,9 +370,13 @@ export class AndroidRobot implements Robot {
 
 	public async getElementsOnScreen(): Promise<ScreenElement[]> {
 		const parsedXml = await this.getUiAutomatorXml();
-		const hierarchy = parsedXml.hierarchy;
-		const elements = this.collectElements(hierarchy.node);
-		return elements;
+		const rootNode = parsedXml.hierarchy.node;
+		if (!rootNode) {
+			return [];
+		}
+
+		const rootNodes = Array.isArray(rootNode) ? rootNode : [rootNode];
+		return rootNodes.flatMap(node => this.collectElements(node));
 	}
 
 	public async terminateApp(packageName: string): Promise<void> {
@@ -452,6 +464,16 @@ export class AndroidRobot implements Robot {
 		this.adb("shell", "input", "tap", `${x}`, `${y}`);
 	}
 
+	public async multiTap(coordinates: Array<{ x: number; y: number }>, delayMs: number): Promise<void> {
+		for (let i = 0; i < coordinates.length; i++) {
+			const coordinate = coordinates[i];
+			await this.tap(coordinate.x, coordinate.y);
+			if (i < coordinates.length - 1) {
+				await new Promise(resolve => setTimeout(resolve, delayMs));
+			}
+		}
+	}
+
 	public async longPress(x: number, y: number, duration: number): Promise<void> {
 		// a long press is a swipe with no movement and a long duration
 		this.adb("shell", "input", "swipe", `${x}`, `${y}`, `${x}`, `${y}`, `${duration}`);
@@ -477,20 +499,188 @@ export class AndroidRobot implements Robot {
 	}
 
 	private async getUiAutomatorDump(): Promise<string> {
-		for (let tries = 0; tries < 10; tries++) {
-			const dump = this.adb("exec-out", "uiautomator", "dump", "/dev/tty").toString();
-			// note: we're not catching other errors here. maybe we should check for <?xml
-			if (dump.includes("null root node returned by UiTestAutomationBridge")) {
-				// uncomment for debugging
-				// const screenshot = await this.getScreenshot();
-				// console.error("Failed to get UIAutomator XML. Here's a screenshot: " + screenshot.toString("base64"));
-				continue;
-			}
-
-			return dump.substring(dump.indexOf("<?xml"));
+		try {
+			return await this.getUiAutomatorDumpViaHttp();
+		} catch (error) {
+			// uiautomator2's HTTP server is optional; try the Python helper next.
 		}
 
-		throw new ActionableError("Failed to get UIAutomator XML");
+		try {
+			return await this.getUiAutomatorDumpViaPython();
+		} catch (error) {
+			// Python uiautomator2 is optional; keep the shell path as the final fallback.
+		}
+
+		return await this.getUiAutomatorDumpViaShell();
+	}
+
+	private async getUiAutomatorDumpViaHttp(): Promise<string> {
+		let localPort: string | undefined;
+
+		try {
+			const forwardOutput = this.adb("forward", "tcp:0", "tcp:9008").toString().trim();
+			const portMatch = forwardOutput.match(/\d+/);
+			if (!portMatch) {
+				throw new Error(`Could not parse adb forward port from "${forwardOutput}"`);
+			}
+
+			localPort = portMatch[0];
+			const controller = new AbortController();
+			const timeout = setTimeout(() => controller.abort(), HTTP_UIAUTOMATOR_TIMEOUT);
+
+			try {
+				const response = await fetch(`http://127.0.0.1:${localPort}/jsonrpc/0`, {
+					method: "POST",
+					headers: {
+						"Content-Type": "application/json",
+						"Accept-Encoding": "",
+						"Connection": "close",
+					},
+					body: JSON.stringify({
+						jsonrpc: "2.0",
+						id: 1,
+						method: "dumpWindowHierarchy",
+						params: [false, 50],
+					}),
+					signal: controller.signal,
+				});
+
+				if (!response.ok) {
+					throw new Error(`uiautomator2 HTTP dump failed with status ${response.status}`);
+				}
+
+				const body = await response.json() as any;
+				const result = body?.result;
+				const xmlDump = typeof result?.result === "string" ? result.result : typeof result === "string" ? result : undefined;
+				if (!xmlDump) {
+					throw new Error("uiautomator2 HTTP response did not include result.result XML");
+				}
+
+				return xmlDump;
+			} finally {
+				clearTimeout(timeout);
+			}
+		} finally {
+			if (localPort) {
+				try {
+					this.silentAdb("forward", "--remove", `tcp:${localPort}`);
+				} catch (error) {
+					// best-effort cleanup
+				}
+			}
+		}
+	}
+
+	private getDumpUiScriptPath(): string {
+		const candidates = [
+			path.join(__dirname, "..", "dump_ui.py"),
+			path.join(__dirname, "dump_ui.py"),
+		];
+
+		for (const candidate of candidates) {
+			if (existsSync(candidate)) {
+				return candidate;
+			}
+		}
+
+		throw new Error(`dump_ui.py not found in ${candidates.join(", ")}`);
+	}
+
+	private async getUiAutomatorDumpViaPython(): Promise<string> {
+		execFileSync("python3", ["-c", "import uiautomator2"], {
+			timeout: PYTHON_IMPORT_TIMEOUT,
+			stdio: ["ignore", "ignore", "pipe"],
+		});
+
+		const scriptPath = this.getDumpUiScriptPath();
+		const tempFile = path.join(os.tmpdir(), `ui_dump_${Date.now()}.xml`);
+
+		try {
+			const stderrChunks: Buffer[] = [];
+			const exitCode = await new Promise<number>((resolve, reject) => {
+				const child = spawn("python3", [scriptPath, "-d", this.deviceId, "-o", tempFile], {
+					stdio: ["ignore", "ignore", "pipe"],
+				});
+
+				const timeout = setTimeout(() => {
+					child.kill("SIGKILL");
+					reject(new Error(`Timed out after ${PYTHON_DUMP_TIMEOUT}ms while running dump_ui.py`));
+				}, PYTHON_DUMP_TIMEOUT);
+
+				child.stderr?.on("data", chunk => {
+					stderrChunks.push(Buffer.from(chunk));
+				});
+
+				child.on("error", error => {
+					clearTimeout(timeout);
+					reject(error);
+				});
+
+				child.on("close", code => {
+					clearTimeout(timeout);
+					resolve(code ?? 0);
+				});
+			});
+
+			if (exitCode !== 0) {
+				const stderr = Buffer.concat(stderrChunks).toString().trim();
+				throw new Error(stderr || `dump_ui.py exited with code ${exitCode}`);
+			}
+
+			return readFileSync(tempFile, "utf8");
+		} finally {
+			try {
+				unlinkSync(tempFile);
+			} catch (error) {
+				// temp file may not have been created
+			}
+		}
+	}
+
+	private async getUiAutomatorDumpViaShell(): Promise<string> {
+		for (let tries = 0; tries < SHELL_DUMP_RETRIES; tries++) {
+			let dump = "";
+			try {
+				dump = this.adb("exec-out", "uiautomator", "dump", "/dev/tty").toString();
+			} catch (error: any) {
+				const stdout = error.stdout ? error.stdout.toString() : "";
+				const stderr = error.stderr ? error.stderr.toString() : "";
+				dump = stdout + stderr;
+			}
+
+			if (!this.shouldRetryShellUiAutomatorDump(dump)) {
+				return dump.substring(dump.indexOf("<?xml"));
+			}
+
+			if (tries < SHELL_DUMP_RETRIES - 1) {
+				await new Promise(resolve => setTimeout(resolve, SHELL_DUMP_RETRY_DELAY));
+			}
+		}
+
+		throw new ActionableError("Failed to get UIAutomator XML after 10 tries");
+	}
+
+	private shouldRetryShellUiAutomatorDump(dump: string): boolean {
+		const trimmedDump = dump.trim();
+		if (dump.includes("null root node returned by UiTestAutomationBridge")) {
+			return true;
+		}
+
+		if (dump.includes("ERROR: could not get idle state")) {
+			return true;
+		}
+
+		if (trimmedDump.startsWith("ERROR") && trimmedDump.length < 512) {
+			return true;
+		}
+
+		const xmlStart = dump.indexOf("<?xml");
+		if (xmlStart < 0) {
+			return true;
+		}
+
+		const xmlDump = dump.substring(xmlStart).trim();
+		return /<hierarchy rotation="(?:0|90|180|270)"\s*\/>\s*$/.test(xmlDump);
 	}
 
 	private async getUiAutomatorXml(): Promise<UiAutomatorXml> {
@@ -500,18 +690,37 @@ export class AndroidRobot implements Robot {
 			attributeNamePrefix: "",
 		});
 
-		return parser.parse(dump) as UiAutomatorXml;
+		const parsed = parser.parse(dump) as Partial<UiAutomatorXml>;
+		if (!parsed.hierarchy) {
+			return { hierarchy: {} };
+		}
+
+		return { hierarchy: parsed.hierarchy };
 	}
 
 	private getScreenElementRect(node: UiAutomatorXmlNode): ScreenElementRect {
 		const bounds = String(node.bounds);
 
-		const [, left, top, right, bottom] = bounds.match(/^\[(\d+),(\d+)\]\[(\d+),(\d+)\]$/)?.map(Number) || [];
+		const match = bounds.match(/^\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]$/);
+		if (!match) {
+			return {
+				x: 0,
+				y: 0,
+				width: 0,
+				height: 0,
+			};
+		}
+
+		const [, leftString, topString, rightString, bottomString] = match;
+		const left = Number(leftString);
+		const top = Number(topString);
+		const right = Number(rightString);
+		const bottom = Number(bottomString);
 		return {
 			x: left,
 			y: top,
-			width: right - left,
-			height: bottom - top,
+			width: Math.max(0, right - left),
+			height: Math.max(0, bottom - top),
 		};
 	}
 }

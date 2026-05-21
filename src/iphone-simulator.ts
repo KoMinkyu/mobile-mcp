@@ -251,6 +251,16 @@ export class Simctl implements Robot {
 		return wda.tap(x, y);
 	}
 
+	public async multiTap(coordinates: Array<{ x: number; y: number }>, delayMs: number): Promise<void> {
+		for (let i = 0; i < coordinates.length; i++) {
+			const coordinate = coordinates[i];
+			await this.tap(coordinate.x, coordinate.y);
+			if (i < coordinates.length - 1) {
+				await new Promise(resolve => setTimeout(resolve, delayMs));
+			}
+		}
+	}
+
 	public async doubleTap(x: number, y: number): Promise<void> {
 		const wda = await this.wda();
 		await wda.doubleTap(x, y);

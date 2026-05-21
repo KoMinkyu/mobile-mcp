@@ -11,6 +11,115 @@ describe("android", () => {
 
 	const android = new AndroidRobot(devices?.[0]?.deviceId || "");
 
+	it("should return no elements when the hierarchy root node is missing", async function() {
+		const robot = new AndroidRobot("");
+		(robot as any).getUiAutomatorXml = async () => ({ hierarchy: {} });
+
+		const elements = await robot.getElementsOnScreen();
+		assert.deepEqual(elements, []);
+	});
+
+	it("should collect elements from a single child node", async function() {
+		const robot = new AndroidRobot("");
+		const elements = (robot as any).collectElements({
+			node: {
+				"class": "android.widget.Button",
+				"text": "1",
+				"bounds": "[10,20][110,120]",
+				"resource-id": "keypad_1",
+				"checkable": "true",
+			},
+		});
+
+		assert.equal(elements.length, 1);
+		assert.equal(elements[0].text, "1");
+		assert.equal(elements[0].identifier, "keypad_1");
+		assert.deepEqual(elements[0].rect, {
+			x: 10,
+			y: 20,
+			width: 100,
+			height: 100,
+		});
+	});
+
+	it("should preserve bounds as absolute pixel rectangles", async function() {
+		const robot = new AndroidRobot("");
+		const elements = (robot as any).collectElements({
+			node: {
+				"class": "android.widget.Button",
+				"text": "partial",
+				"bounds": "[-10,20][90,120]",
+			},
+		});
+
+		assert.equal(elements.length, 1);
+		assert.deepEqual(elements[0].rect, {
+			x: -10,
+			y: 20,
+			width: 100,
+			height: 100,
+		});
+	});
+
+	it("should ignore nodes with invalid bounds", async function() {
+		const robot = new AndroidRobot("");
+		const elements = (robot as any).collectElements({
+			node: [
+				{
+					"class": "android.widget.Button",
+					"text": "missing bounds",
+				},
+				{
+					"class": "android.widget.Button",
+					"text": "zero width",
+					"bounds": "[10,20][10,120]",
+				},
+				{
+					"class": "android.widget.Button",
+					"text": "zero height",
+					"bounds": "[10,20][110,20]",
+				},
+				{
+					"class": "android.widget.Button",
+					"text": "bad bounds",
+					"bounds": "bad",
+				},
+			],
+		});
+
+		assert.deepEqual(elements, []);
+	});
+
+	it("should retry shell dumps that contain empty hierarchies", async function() {
+		const robot = new AndroidRobot("");
+		assert.equal((robot as any).shouldRetryShellUiAutomatorDump("<?xml version=\"1.0\" encoding=\"UTF-8\"?><hierarchy rotation=\"0\" />"), true);
+		assert.equal((robot as any).shouldRetryShellUiAutomatorDump("<?xml version=\"1.0\" encoding=\"UTF-8\"?><hierarchy rotation=\"90\" />"), true);
+		assert.equal((robot as any).shouldRetryShellUiAutomatorDump("<?xml version=\"1.0\" encoding=\"UTF-8\"?><hierarchy rotation=\"0\"><node bounds=\"[0,0][1,1]\" /></hierarchy>"), false);
+	});
+
+	it("should multi-tap coordinates in order without trailing delay", async function() {
+		class TestAndroidRobot extends AndroidRobot {
+			public taps: Array<{ x: number; y: number }> = [];
+
+			public override async tap(x: number, y: number): Promise<void> {
+				this.taps.push({ x, y });
+			}
+		}
+
+		const robot = new TestAndroidRobot("");
+		await robot.multiTap([
+			{ x: 1, y: 2 },
+			{ x: 3, y: 4 },
+			{ x: 5, y: 6 },
+		], 0);
+
+		assert.deepEqual(robot.taps, [
+			{ x: 1, y: 2 },
+			{ x: 3, y: 4 },
+			{ x: 5, y: 6 },
+		]);
+	});
+
 	it("should be able to get the screen size", async function() {
 		hasOneAndroidDevice || this.skip();
 		const screenSize = await android.getScreenSize();
